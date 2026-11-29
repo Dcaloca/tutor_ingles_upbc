@@ -255,4 +255,282 @@ def procesar_interaccion_tutor(texto_usuario, ruta_audio, nivel_upbc, modo_enfoq
         REGLAS OBLIGATORIAS:
         1. Si recibes AUDIO, escucha cuidadosamente la fonética real del estudiante y señala en español qué palabras sonaron poco claras y cómo pronunciarlas.
         2. Revisa la gramática y vocabulario en español usando 'En lugar de esto -> Intenta esto'.
-        3. Responde en inglés natural acorde al nivel {info_nivel['ce
+        3. Responde en inglés natural acorde al nivel {info_nivel['cefr']} y cierra SIEMPRE con una pregunta corta en inglés alineada al enfoque elegido ({modo_enfoque}).
+        4. Sé conciso y no utilices emojis.
+        """
+
+        contexto_previo = ""
+        if historial_chat:
+            ultimos = historial_chat[-4:]
+            contexto_previo = "Contexto reciente:\n" + "\n".join(
+                [f"{m['role']}: {m['content']}" for m in ultimos]
+            ) + "\n\nNuevo mensaje:\n"
+
+        contenidos = []
+        if ruta_audio:
+            with open(ruta_audio, "rb") as f:
+                audio_bytes = f.read()
+            ext = os.path.splitext(ruta_audio)[1].lower()
+            mime = "audio/mp3" if ext == ".mp3" else "audio/wav"
+            contenidos.append(
+                contexto_previo +
+                "Analiza este audio del estudiante. Evalúa su PRONUNCIACIÓN, gramática y respóndele:"
+            )
+            contenidos.append(types.Part.from_bytes(data=audio_bytes, mime_type=mime))
+        else:
+            contenidos.append(contexto_previo + texto_usuario)
+
+        response = llamar_gemini_rapido(
+            contents=contenidos,
+            schema_pydantic=RespuestaTutorVoz,
+            api_key_usuario=api_key_usuario,
+            system_instruction=instrucciones,
+            temp=0.5
+        )
+
+        resultado = RespuestaTutorVoz.model_validate_json(response.text)
+
+        mensaje_usuario = f"[Audio]: {resultado.transcripcion_usuario}" if ruta_audio else texto_usuario
+        historial_chat.append({"role": "user", "content": mensaje_usuario})
+        historial_chat.append({"role": "assistant", "content": resultado.respuesta_tutor})
+
+        audio_respuesta = texto_a_audio_seguro(
+            resultado.respuesta_tutor,
+            es_basico=(info_nivel["cefr"] == "A1")
+        )
+
+        titulo_gram = "Revisión de gramática:" if resultado.tiene_errores_gramatica else "Gramática correcta:"
+        panel_completo = (
+            f"### {titulo_gram}\n{resultado.correccion_gramatica}\n\n"
+            f"---\n\n"
+            f"### Revisión de pronunciación:\n{resultado.evaluacion_pronunciacion}"
+        )
+
+        return historial_chat, panel_completo, audio_respuesta, "", None
+
+    except Exception as e:
+        mensaje_error = f"**Ocurrió un problema al procesar tu mensaje:**\n`{str(e)}`\n\nVerifica tu API Key en la barra superior."
+        return historial_chat, mensaje_error, None, texto_usuario, None
+
+# ==========================================
+# 6. MODO PRÁCTICA UPBC (USA EL ENFOQUE ELEGIDO)
+# ==========================================
+def cargar_nuevo_ejercicio(nivel_upbc, modo_enfoque, api_key_usuario, contexto_pdf):
+    if modo_enfoque in ["Basado en mi PDF", "Mixto (PDF + Tema General)"] and (not contexto_pdf or not contexto_pdf.strip()):
+        return (
+            "### Falta cargar un PDF",
+            gr.update(choices=[], value=None),
+            "Sube un PDF en la Pestaña 3 o cambia el selector superior a 'Tema General UPBC'.",
+            {}
+        )
+
+    try:
+        info_nivel = NIVELES_UPBC[nivel_upbc]
+        if modo_enfoque == "Basado en mi PDF":
+            prompt = f"""
+            Genera una pregunta de comprensión o vocabulario de opción múltiple (4 opciones) en inglés basada EXCLUSIVAMENTE en el siguiente PDF del estudiante.
+            Adapta la redacción al nivel {nivel_upbc} ({info_nivel['cefr']}).
+            DOCUMENTO:
+            {contexto_pdf[:12000]}
+            """
+            etiqueta = "Basado en tu PDF"
+        elif modo_enfoque == "Mixto (PDF + Tema General)":
+            prompt = f"""
+            Genera un ejercicio de opción múltiple (4 opciones) en inglés que evalúe la gramática de {nivel_upbc} ({info_nivel['cefr']}: {info_nivel['temas']}) usando vocabulario o contexto sacado de este PDF:
+            {contexto_pdf[:8000]}
+            """
+            etiqueta = f"Mixto ({nivel_upbc} + PDF)"
+        else:
+            prompt = f"""
+            Genera un ejercicio breve de opción múltiple (4 opciones) para la UPBC.
+            Nivel: {nivel_upbc} ({info_nivel['cefr']}). Temas: {info_nivel['temas']}.
+            Contexto recomendado: vida universitaria, ingeniería, negocios internacionales o situaciones cotidianas.
+            """
+            etiqueta = nivel_upbc
+
+        response = llamar_gemini_rapido(
+            contents=prompt,
+            schema_pydantic=EjercicioUPBC,
+            api_key_usuario=api_key_usuario,
+            temp=0.7
+        )
+        ej = EjercicioUPBC.model_validate_json(response.text)
+        estado_ejercicio = {
+            "respuesta_correcta": ej.respuesta_correcta,
+            "explicacion": ej.explicacion,
+            "respondido": False
+        }
+        return (
+            f"**Enfoque ({etiqueta}):** {ej.tema_gramatical}\n\n### Question:\n**{ej.pregunta}**",
+            gr.update(choices=ej.opciones, value=None),
+            "Selecciona una opción y presiona Verificar.",
+            estado_ejercicio
+        )
+    except Exception as e:
+        return f"Error al generar pregunta: {e}", gr.update(choices=[], value=None), "Verifica tu API Key e intenta de nuevo.", {}
+
+def verificar_respuesta(opcion_elegida, estado_ejercicio, puntaje_actual):
+    if not estado_ejercicio or "respuesta_correcta" not in estado_ejercicio:
+        return "Primero presiona 'Nueva Pregunta'.", puntaje_actual, estado_ejercicio
+    if not opcion_elegida:
+        return "Selecciona una opción antes de verificar.", puntaje_actual, estado_ejercicio
+    if estado_ejercicio.get("respondido"):
+        return "Ya respondiste esta pregunta. Presiona 'Nueva Pregunta'.", puntaje_actual, estado_ejercicio
+
+    estado_ejercicio["respondido"] = True
+    correcta = estado_ejercicio["respuesta_correcta"]
+    explicacion = estado_ejercicio["explicacion"]
+
+    if opcion_elegida == correcta:
+        puntaje_actual += 10
+        mensaje = f"**¡Correcto! (+10 puntos)**\n\n**Explicación:** {explicacion}"
+    else:
+        mensaje = f"**Incorrecto.** La respuesta correcta era: **{correcta}**\n\n**Explicación:** {explicacion}"
+
+    return mensaje, puntaje_actual, estado_ejercicio
+
+# ==========================================
+# 7. INTERFAZ GRÁFICA CON GRADIO
+# ==========================================
+with gr.Blocks(title="Tutor de Inglés y Base de Conocimiento - UPBC") as app:
+    estado_pdf_texto = gr.State("")
+
+    gr.Markdown("# Asistente Inteligente de Inglés - UPBC")
+    gr.Markdown("Practica conversación por texto o voz, entrena por nivel UPBC o **sube un PDF** y elige cuándo practicar sobre él.")
+
+    with gr.Accordion("Configuración de API Key (Opcional - Ingresar o cambiar clave de Gemini)", open=not bool(API_KEY_DEFAULT)):
+        gr.Markdown("Si la cuota gratuita compartida se agota o ejecutas la app sin llave preconfigurada, pega tu clave de [Google AI Studio](https://aistudio.google.com/apikey):")
+        with gr.Row():
+            txt_api_key = gr.Textbox(
+                placeholder="Pega aquí tu Google Gemini API Key (AIzaSy...)",
+                label="Tu Google Gemini API Key",
+                type="password",
+                scale=4
+            )
+            btn_guardar_key = gr.Button("Verificar y Usar Clave", variant="secondary", scale=1)
+        estado_api_key = gr.Markdown(
+            value="Estado: Usando clave predeterminada activa." if API_KEY_DEFAULT else "Estado: Sin clave predeterminada. Ingresa tu API Key para comenzar."
+        )
+
+    btn_guardar_key.click(
+        fn=validar_y_guardar_key,
+        inputs=[txt_api_key],
+        outputs=[estado_api_key]
+    )
+
+    with gr.Row():
+        selector_nivel_upbc = gr.Dropdown(
+            choices=list(NIVELES_UPBC.keys()),
+            value="Inglés IV - VI (Nivel A2 - Básico Consolidado)",
+            label="1. Materia / Nivel Actual en UPBC",
+            scale=2
+        )
+        selector_enfoque = gr.Radio(
+            choices=["Tema General UPBC", "Basado en mi PDF", "Mixto (PDF + Tema General)"],
+            value="Tema General UPBC",
+            label="2. ¿Sobre qué quieres que te pregunte hoy?",
+            scale=2
+        )
+        indicador_pdf_activo = gr.Textbox(
+            value="Sin documento cargado.",
+            label="Archivo PDF en memoria",
+            interactive=False,
+            scale=1
+        )
+
+    with gr.Tabs():
+        # --- PESTAÑA 1: CONVERSACIÓN ---
+        with gr.TabItem("1. Conversación, Gramática y Pronunciación"):
+            with gr.Row():
+                with gr.Column(scale=2):
+                    chatbot = gr.Chatbot(label="Conversación en Inglés", height=380)
+                    with gr.Row():
+                        txt_entrada = gr.Textbox(
+                            placeholder="Escribe en inglés aquí...",
+                            label="Mensaje de texto",
+                            scale=3
+                        )
+                        audio_entrada = gr.Audio(
+                            sources=["microphone"],
+                            type="filepath",
+                            label="Grabar voz (Pronunciación)",
+                            scale=2
+                        )
+                    with gr.Row():
+                        btn_enviar = gr.Button("Enviar al Tutor", variant="primary")
+                        btn_limpiar = gr.Button("Reiniciar Chat")
+
+                with gr.Column(scale=1):
+                    audio_salida = gr.Audio(label="Escuchar pronunciación correcta del Tutor", autoplay=True)
+                    panel_revision = gr.Markdown(
+                        value="### Revisión de gramática y pronunciación:\n\nAquí aparecerán tus correcciones y consejos de pronunciación."
+                    )
+
+            btn_enviar.click(
+                fn=procesar_interaccion_tutor,
+                inputs=[txt_entrada, audio_entrada, selector_nivel_upbc, selector_enfoque, txt_api_key, estado_pdf_texto, chatbot],
+                outputs=[chatbot, panel_revision, audio_salida, txt_entrada, audio_entrada]
+            )
+            txt_entrada.submit(
+                fn=procesar_interaccion_tutor,
+                inputs=[txt_entrada, audio_entrada, selector_nivel_upbc, selector_enfoque, txt_api_key, estado_pdf_texto, chatbot],
+                outputs=[chatbot, panel_revision, audio_salida, txt_entrada, audio_entrada]
+            )
+            btn_limpiar.click(
+                fn=lambda: ([], "### Revisión de gramática y pronunciación:\n\nConversación reiniciada.", None),
+                outputs=[chatbot, panel_revision, audio_salida]
+            )
+
+        # --- PESTAÑA 2: EJERCICIOS ---
+        with gr.TabItem("2. Ejercicios (Nivel UPBC o PDF)"):
+            estado_ej = gr.State({})
+            puntaje_box = gr.Number(value=0, label="Puntaje acumulado", interactive=False)
+            texto_pregunta = gr.Markdown("### Presiona 'Nueva Pregunta' para comenzar.")
+            opciones_radio = gr.Radio(choices=[], label="Elige la respuesta correcta:")
+
+            with gr.Row():
+                btn_verificar = gr.Button("Verificar Respuesta", variant="primary")
+                btn_siguiente = gr.Button("Nueva Pregunta")
+
+            retroalimentacion_ej = gr.Markdown("")
+
+            btn_siguiente.click(
+                fn=cargar_nuevo_ejercicio,
+                inputs=[selector_nivel_upbc, selector_enfoque, txt_api_key, estado_pdf_texto],
+                outputs=[texto_pregunta, opciones_radio, retroalimentacion_ej, estado_ej]
+            )
+            btn_verificar.click(
+                fn=verificar_respuesta,
+                inputs=[opciones_radio, estado_ej, puntaje_box],
+                outputs=[retroalimentacion_ej, puntaje_box, estado_ej]
+            )
+
+        # --- PESTAÑA 3: BASE DE CONOCIMIENTO (PDF) ---
+        with gr.TabItem("3. Base de Conocimientos (Subir PDF)"):
+            gr.Markdown("Sube cualquier archivo **PDF** (apuntes de clase, artículos técnicos, lecturas de Inglés UPBC o manuales). Puedes dejarlo guardado y alternar arriba entre **Tema General UPBC**, **Basado en mi PDF** o **Mixto**.")
+            with gr.Row():
+                archivo_pdf_input = gr.File(
+                    label="Selecciona tu archivo PDF",
+                    file_types=[".pdf"],
+                    scale=3
+                )
+                with gr.Column(scale=1):
+                    btn_procesar_pdf = gr.Button("Cargar PDF al Tutor", variant="primary")
+                    btn_quitar_pdf = gr.Button("Quitar PDF")
+
+            resultado_guia_pdf = gr.Markdown("### Sube un PDF y presiona 'Cargar PDF al Tutor' para generar tu guía de estudio.")
+
+            btn_procesar_pdf.click(
+                fn=procesar_pdf_usuario,
+                inputs=[archivo_pdf_input, selector_nivel_upbc, txt_api_key],
+                outputs=[estado_pdf_texto, indicador_pdf_activo, resultado_guia_pdf, selector_enfoque]
+            )
+            btn_quitar_pdf.click(
+                fn=limpiar_pdf,
+                outputs=[estado_pdf_texto, indicador_pdf_activo, resultado_guia_pdf, selector_enfoque]
+            )
+
+app.launch(
+    server_name="0.0.0.0",
+    server_port=int(os.environ.get("PORT", 7860))
+)
