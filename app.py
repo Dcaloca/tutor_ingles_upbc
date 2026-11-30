@@ -13,9 +13,9 @@ from google.genai import types
 API_KEY_DEFAULT = os.environ.get("GEMINI_API_KEY", "")
 
 MODELOS_BASE = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-latest"
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash"
 ]
 
 def obtener_cliente_gemini(api_key_usuario: str):
@@ -33,7 +33,7 @@ def validar_y_guardar_key(nueva_key: str) -> str:
         return "Estado: Por favor pega una API Key válida de Google AI Studio (empieza con AIza...)."
     try:
         cliente_prueba = genai.Client(api_key=nueva_key.strip())
-        cliente_prueba.models.generate_content(model="gemini-2.5-flash-lite", contents="Hi")
+        cliente_prueba.models.generate_content(model="gemini-3.5-flash-lite", contents="Hi")
         return "Estado: API Key verificada y activa para esta sesión."
     except Exception as e:
         return f"Estado: La API Key no es válida o falló la conexión ({e})."
