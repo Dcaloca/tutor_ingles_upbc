@@ -13,9 +13,9 @@ from google.genai import types
 API_KEY_DEFAULT = os.environ.get("GEMINI_API_KEY", "")
 
 MODELOS_BASE = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash"
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.5-flash-lite"
 ]
 
 def obtener_cliente_gemini(api_key_usuario: str):
@@ -24,7 +24,10 @@ def obtener_cliente_gemini(api_key_usuario: str):
         raise ValueError(
             "No hay una API Key configurada. Abre 'Configuración de API Key' arriba y pega tu llave de Google AI Studio."
         )
-    return genai.Client(api_key=llave_final)
+    return genai.Client(
+        api_key=llave_final,
+        http_options=types.HttpOptions(api_version="v1beta", timeout=15000)
+    )
 
 def validar_y_guardar_key(nueva_key: str) -> str:
     if not nueva_key or not nueva_key.strip():
@@ -32,8 +35,8 @@ def validar_y_guardar_key(nueva_key: str) -> str:
             return "Estado: Usando la API Key predeterminada del sistema."
         return "Estado: Por favor pega una API Key válida de Google AI Studio (empieza con AIza...)."
     try:
-        cliente_prueba = genai.Client(api_key=nueva_key.strip())
-        cliente_prueba.models.generate_content(model="gemini-3.5-flash-lite", contents="Hi")
+        cliente_prueba = obtener_cliente_gemini(nueva_key.strip())
+        cliente_prueba.models.generate_content(model="gemini-2.5-flash", contents="Hi")
         return "Estado: API Key verificada y activa para esta sesión."
     except Exception as e:
         return f"Estado: La API Key no es válida o falló la conexión ({e})."
@@ -51,10 +54,6 @@ def llamar_gemini_rapido(contents, schema_pydantic, api_key_usuario="", system_i
             }
             if system_instruction:
                 config_args["system_instruction"] = system_instruction
-            try:
-                config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-            except Exception:
-                pass
 
             return cliente_activo.models.generate_content(
                 model=modelo,
@@ -63,6 +62,8 @@ def llamar_gemini_rapido(contents, schema_pydantic, api_key_usuario="", system_i
             )
         except Exception as e:
             ultimo_error = e
+            if "API_KEY_INVALID" in str(e) or "400" in str(e) or "403" in str(e):
+                break
 
     raise RuntimeError(f"Error de conexión con Gemini: {ultimo_error}")
 
