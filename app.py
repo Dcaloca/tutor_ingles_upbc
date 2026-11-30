@@ -190,6 +190,7 @@ def texto_a_audio_seguro(texto_ingles: str, es_basico: bool = False):
         tts = gTTS(text=texto_ingles.strip(), lang='en', slow=es_basico)
         archivo_temp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
         tts.save(archivo_temp.name)
+        archivo_temp.close()
         return archivo_temp.name
     except Exception:
         return None
@@ -279,6 +280,9 @@ def procesar_interaccion_tutor(texto_usuario, ruta_audio, nivel_upbc, modo_enfoq
         historial_chat.append({"role": "user", "content": mensaje_usuario})
         historial_chat.append({"role": "assistant", "content": resultado.respuesta_tutor})
 
+        es_basico = info_nivel["cefr"] == "A1"
+        audio_respuesta = texto_a_audio_seguro(resultado.respuesta_tutor, es_basico=es_basico)
+
         titulo_gram = "Revisión de gramática:" if resultado.tiene_errores_gramatica else "Gramática correcta:"
         panel_completo = (
             f"### {titulo_gram}\n{resultado.correccion_gramatica}\n\n"
@@ -286,18 +290,11 @@ def procesar_interaccion_tutor(texto_usuario, ruta_audio, nivel_upbc, modo_enfoq
             f"### Revisión de pronunciación:\n{resultado.evaluacion_pronunciacion}"
         )
 
-        return historial_chat, panel_completo, None, "", None
+        return historial_chat, panel_completo, audio_respuesta, "", None
 
     except Exception as e:
         mensaje_error = f"**Ocurrió un problema al procesar tu mensaje:**\n`{str(e)}`\n\nVerifica tu API Key en la barra superior."
         return historial_chat, mensaje_error, None, texto_usuario, None
-
-def generar_audio_diferido(historial_chat, nivel_upbc):
-    if not historial_chat or historial_chat[-1]["role"] != "assistant":
-        return None
-    ultimo_mensaje = historial_chat[-1]["content"]
-    es_basico = NIVELES_UPBC[nivel_upbc]["cefr"] == "A1"
-    return texto_a_audio_seguro(ultimo_mensaje, es_basico=es_basico)
 
 # ==========================================
 # 6. MODO PRÁCTICA UPBC (USA EL ENFOQUE ELEGIDO)
@@ -457,19 +454,11 @@ with gr.Blocks(title="Tutor de Inglés y Base de Conocimiento - UPBC") as app:
                 fn=procesar_interaccion_tutor,
                 inputs=[txt_entrada, audio_entrada, selector_nivel_upbc, selector_enfoque, txt_api_key, estado_pdf_texto, chatbot],
                 outputs=[chatbot, panel_revision, audio_salida, txt_entrada, audio_entrada]
-            ).then(
-                fn=generar_audio_diferido,
-                inputs=[chatbot, selector_nivel_upbc],
-                outputs=[audio_salida]
             )
             txt_entrada.submit(
                 fn=procesar_interaccion_tutor,
                 inputs=[txt_entrada, audio_entrada, selector_nivel_upbc, selector_enfoque, txt_api_key, estado_pdf_texto, chatbot],
                 outputs=[chatbot, panel_revision, audio_salida, txt_entrada, audio_entrada]
-            ).then(
-                fn=generar_audio_diferido,
-                inputs=[chatbot, selector_nivel_upbc],
-                outputs=[audio_salida]
             )
             btn_limpiar.click(
                 fn=lambda: ([], "### Revisión de gramática y pronunciación:\n\nConversación reiniciada.", None),
